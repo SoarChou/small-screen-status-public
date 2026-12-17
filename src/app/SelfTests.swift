@@ -13,6 +13,27 @@ enum SelfTests {
         model.now = Date(timeIntervalSince1970: 1000)
         var count = 0
         func check(_ condition: Bool, _ message: String) { count += 1; if !condition { fatalError(message) } }
+        let nav = PageSegments.Host(titles: ["任务", "待处理", "工具"], label: "小屏页面")
+        nav.frame = NSRect(x: 0, y: 0, width: 365, height: 46)
+        if #available(macOS 27.0, *) {
+            check(nav.control.value(forKey: "role") as? Int == 1, "Native tab drag role is missing")
+        }
+        nav.layoutSubtreeIfNeeded()
+        check(nav.control.segmentCount == 3 && nav.control.trackingMode == .selectOne, "Native navigation is not single-selection")
+        var visits = [String]()
+        nav.select = { visits.append(PageSegments.pages[$0]) }
+        for index in [1, 2, 0, 0] {
+            nav.control.selectedSegment = index
+            nav.changed(nav.control)
+        }
+        check(visits == ["interactions", "tools", "tasks", "tasks"], "Segment order or repeated activation changed")
+        check(nav.control.frame.size == nav.bounds.size, "Native navigation escaped its host")
+        let harnesses = Model.supportedSources.map(Harness.init)
+        check(Set(harnesses.map(\.tint)).count == harnesses.count, "Sources share a tint")
+        check(Set(harnesses.map(\.symbol)).count == harnesses.count, "Ambiguous fallback symbols")
+        check(harnesses.allSatisfy { NSImage(systemSymbolName: $0.symbol, accessibilityDescription: nil) != nil },
+              "A fallback symbol is unavailable")
+        check(Harness("other").artwork == nil && Harness("other").name == "other", "Unknown source was misidentified")
         let displays = [DisplayOption(name: "Main", area: 100, isMain: true),
                         DisplayOption(name: "Large", area: 900, isMain: false),
                         DisplayOption(name: "Small", area: 200, isMain: false)]
@@ -58,6 +79,97 @@ enum SelfTests {
         check(model.task(at: 1)?.id == a.id && model.task(at: 2)?.id == b.id, "Task positions moved with updates")
         check(model.task(at: 0) == nil && model.task(at: 3) == nil, "Invalid positions were accepted")
         check(a.threadURL?.absoluteString == "codex://threads/\(a.id)", "Wrong thread deep link")
+        check(Model.supportedSources.contains("Claude Code"), "Claude Code source missing from the source list")
+        let claudeJSON = "{\"id\":\"33333333-3333-4333-8333-333333333333\",\"title\":\"C\",\"source\":\"Claude Code\",\"status\":\"done\",\"stage\":\"本轮完成\",\"started\":900,\"updated\":1000,\"transcript\":\"/tmp/claude.jsonl\"}"
+        let claude = try! JSONDecoder().decode(TaskInfo.self, from: Data(claudeJSON.utf8))
+        check(claude.statusLabel == "本轮完成" && claude.threadURL == nil && claude.transcript == "/tmp/claude.jsonl",
+              "Claude Code task was decoded or labelled incorrectly")
+        check(claude.resumeCommand == "/resume " + claude.id && a.resumeCommand == nil, "Wrong session resume action")
+        let restored = try! JSONDecoder().decode(WorkTask.self, from: JSONEncoder().encode(WorkTask(claude)))
+        check(restored.task.transcript == claude.transcript, "Claude transcript lost in inbox")
+        check(claude.duration(at: Date(timeIntervalSince1970: 9000)) == "01:40", "Completed clock kept running")
+        let bridge = Model(root: root, defaults: defaults)
+        var permission = claude
+        permission.status = "waiting"; permission.stage = "等待授权"
+        bridge.ingest(snapshot([permission,permission,a]))
+        check(bridge.questionCount == 1 && bridge.tasks.count == 2, "Waiting hook or duplicate rows mishandled")
+        bridge.toggleSource("Claude Code")
+        check(bridge.questionCount == 0 && bridge.task(at: 1)?.id == a.id, "Hidden source used a position")
+        bridge.toggleSource("Claude Code")
+        bridge.pin(permission)
+        bridge.ingest(snapshot([a]))
+        check(bridge.pinnedTask?.status == "unknown", "Disappeared task still shown running")
+        bridge.quickPanel = "sources"; bridge.overview()
+        check(bridge.quickPanel == nil && bridge.pinnedID == nil && bridge.overviewRevision == 1, "Overview did not reset")
+        bridge.ingest(Snapshot(heartbeat: 1000, primary: claude, active: [], active_count: 0, display_tasks: [], error: nil))
+        check(bridge.tasks.isEmpty, "Expired primary should not replace empty display")
+        bridge.setLogSource("DSH", enabled: true)
+        check(bridge.logSources == ["DSH"], "Source preference not saved")
+        bridge.setLogSource("DSH", enabled: false)
+        // Give the live Claude session a distinct ID from the old result.
+        let awaiting = TaskInfo(id: "awaiting", title: "待授权", source: "Claude Code",
+                                status: "waiting", stage: "等待授权", started: 850, updated: 1002,
+                                finished: nil, detail: nil, progress: nil)
+        let boardRows = [a, claude, b, awaiting]
+        func board(_ order: TaskOrder = .priority, source: String? = nil, recent: Bool = false) -> TaskBoard {
+            TaskBoard(tasks: boardRows, source: source, order: order, recentRequested: recent)
+        }
+        check(board().items.map(\.position) == [4,3,1], "Priority board mixed completed rows with live work")
+        check(board(.newest).items.map(\.position) == [3,1,4], "Newest start ordering wrong")
+        check(board(.oldest).items.map(\.position) == [4,1,3], "Oldest start ordering wrong")
+        check(board(.shortcut).items.map(\.position) == [1,3,4], "Shortcut order changed")
+        check(board(source: "Codex").items.map(\.position) == [3,1], "Filter renumbered shortcuts")
+        check(board(source: "DSH").filter == nil, "Vanished filter hid all tasks")
+        check(board(recent: true).items.map(\.position) == [2], "Recent view contains live tasks")
+        check(board().neighbor(of: awaiting.id, offset: -1)?.id == claude.id, "Backward pin wrap failed")
+        check(board().neighbor(of: b.id, offset: 1)?.id == a.id, "Forward pin failed")
+        let recentFailure = TaskInfo(id: "failed", title: "校验", source: "脚本", status: "error",
+                                     stage: "失败", started: 899, updated: 1010, finished: 1009, detail: nil, progress: nil)
+        let fallback = TaskBoard(tasks: [claude, recentFailure], source: nil, order: .shortcut, recentRequested: false)
+        check(fallback.showingRecent && fallback.items.map(\.position) == [2,1], "Finished order or fallback failed")
+        let resumed = TaskBoard(tasks: [a], source: nil, order: .priority, recentRequested: true)
+        check(!resumed.showingRecent && resumed.items.first?.id == a.id, "Last result expiry left an empty page")
+        let prefs = Model(root: root, defaults: defaults)
+        prefs.setTaskOrder(.newest); prefs.toggleDial()
+        let savedPrefs = Model(root: root, defaults: defaults)
+        check(savedPrefs.digitalOnly && savedPrefs.taskOrder == .newest, "Dial / sort preference lost")
+        prefs.ingest(snapshot([permission,awaiting]))
+        prefs.review(awaiting)
+        check(prefs.tab == "interactions" && prefs.reviewTasks.first?.id == awaiting.id, "Wrong pending task opened")
+        prefs.tab = "tasks"
+        check(prefs.reviewID == nil, "Pending target retained after leaving")
+        prefs.boardTarget = awaiting.id
+        check(prefs.quickTarget?.id == awaiting.id, "Quick action lost focused target")
+        let reopenRoot = root.appendingPathComponent("reopen")
+        try! FileManager.default.createDirectory(at: reopenRoot, withIntermediateDirectories: true)
+        let until = Date().timeIntervalSince1970 + 135
+        let previous: [String: Any] = ["positions":[claude.id], "pinned":claude.id, "pinUntil":until]
+        let reopenState = "{\"heartbeat\":\(Date().timeIntervalSince1970),\"active\":[],\"active_count\":0,\"display_tasks\":[\(claudeJSON)]}"
+        try! Data(reopenState.utf8).write(to: reopenRoot.appendingPathComponent("state.json"))
+        try! JSONSerialization.data(withJSONObject: previous).write(to: reopenRoot.appendingPathComponent("ui-state.json"))
+        let reopened = Model(root: reopenRoot, defaults: defaults)
+        reopened.start(); reopened.timer?.invalidate()
+        check(reopened.pinnedID == claude.id && abs((reopened.pinUntil?.timeIntervalSince1970 ?? 0) - until) < 0.01,
+              "Restart lost or extended the pin")
+        reopened.clearPin(); reopened.writeDiagnostics()
+        let unpinned = Model(root: reopenRoot, defaults: defaults)
+        unpinned.start(); unpinned.timer?.invalidate()
+        check(unpinned.pinnedID == nil, "Restart revived a dismissed pin")
+        let migrationSuite = "small-screen-source-test-\(UUID().uuidString)"
+        let migrationDefaults = UserDefaults(suiteName: migrationSuite)!
+        defer { migrationDefaults.removePersistentDomain(forName: migrationSuite) }
+        migrationDefaults.set(["Codex", "DSH"], forKey: "visibleSources")
+        let migrationModel = Model(root: root, defaults: migrationDefaults)
+        migrationModel.start()
+        check(migrationModel.visibleSources.contains("Claude Code"), "Existing source filter did not enable Claude Code")
+        check(migrationDefaults.stringArray(forKey: "visibleSources")?.contains("Claude Code") == true,
+              "Migrated source filter was not saved")
+        migrationModel.toggleSource("Claude Code")
+        migrationModel.timer?.invalidate()
+        let remigration = Model(root: root, defaults: migrationDefaults)
+        remigration.start()
+        check(!remigration.visibleSources.contains("Claude Code"), "Disabled Claude Code source was re-enabled")
+        remigration.timer?.invalidate()
         let pendingJSON = "{\"id\":\"\(a.id)\",\"title\":\"A\",\"source\":\"Codex\",\"status\":\"waiting\",\"stage\":\"等待你的操作\",\"started\":900,\"updated\":1000,\"interactions\":[{\"id\":\"call-a\",\"kind\":\"question\",\"questions\":[{\"id\":\"0\",\"title\":\"待回答\",\"text\":\"选哪一个？\",\"options\":[{\"label\":\"A\",\"description\":\"解释\"}]}]}]}"
         let waiting = try! JSONDecoder().decode(TaskInfo.self, from: Data(pendingJSON.utf8))
         model.ingest(snapshot([waiting,b]))
@@ -138,6 +250,7 @@ enum SelfTests {
         coordinator.observe([a], now: time)
         coordinator.enqueue(AttentionAlert(id: "timer-test", kind: .timer, title: "计时", targetID: "focus", created: time), now: time)
         coordinator.observe([waiting], now: time.addingTimeInterval(1))
+        check(coordinator.active?.source == waiting.source, "Question lost its source")
         check(coordinator.active?.kind == .question && coordinator.queue.first?.kind == .timer, "Question did not preempt timer")
         coordinator.holdQuestion(); coordinator.advance(now: time.addingTimeInterval(60))
         check(coordinator.active?.kind == .question && coordinator.active?.expires == nil, "Editing question was dismissed by timeout")
@@ -153,8 +266,23 @@ enum SelfTests {
         check(resultEvents.active == nil, "Historical completions were replayed on startup")
         resultEvents.observe([a], now: time.addingTimeInterval(1)); resultEvents.observe([done], now: time.addingTimeInterval(2))
         check(resultEvents.active?.kind == .completion, "Real completion was not shown")
+        check(resultEvents.active?.source == a.source, "Completion lost its source")
         resultEvents.observe([done], now: time.addingTimeInterval(3))
         check(resultEvents.queue.isEmpty, "Completion was duplicated on refresh")
+        let quiet = Model(root: root, defaults: defaults)
+        var focusRequests = 0
+        quiet.onShow = { focusRequests += 1 }
+        quiet.now = time
+        quiet.ingest(snapshot([a]))
+        quiet.ingest(snapshot([done]))
+        check(quiet.attentionAlert?.kind == .completion && quiet.modalAlert == nil && focusRequests == 0,
+              "Completion interrupted the foreground task")
+        quiet.presentQuickPanel("note")
+        check(quiet.quickPanel == "note", "Completion blocked quick actions")
+        quiet.ingest(snapshot([waiting]))
+        check(quiet.modalAlert?.kind == .question, "A pending question failed to interrupt the completion banner")
+        let still = DisplayMotion(reduced: true)
+        check(still.glide == nil && still.update == nil && still.unfold == nil, "Reduced motion started animations")
         let restore = Model(root: root, defaults: defaults)
         restore.now = time; restore.ingest(snapshot([a,b])); restore.pin(b); restore.tab = "tools"
         restore.timerAttention("focus", end: 1000)

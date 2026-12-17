@@ -7,24 +7,26 @@ struct WidgetWorkspace: View {
     var body: some View {
         let size = unit * model.scale
         HStack(alignment: .top, spacing: 16 * unit) {
-            ScrollView {
-                VStack(spacing: 8 * unit) {
-                    ForEach(model.widgets) { widget in
-                        Button { model.selectWidget(widget.id) } label: {
-                            HStack(spacing: 10 * unit) {
-                                Image(systemName: widget.symbol).frame(width: 23 * size)
-                                Text(widget.title).lineLimit(1)
-                                Spacer(minLength: 0)
-                            }.font(.system(size: 26 * size, weight: .medium))
-                                .frame(width: 188 * unit).padding(.vertical, 10 * unit)
-                        }.buttonStyle(ControlStyle(selected: model.selectedWidget?.id == widget.id))
-                    }
+            List(selection: Binding<String?>(get: { model.selectedWidget?.id },
+                                             set: { if let id = $0 { model.selectWidget(id) } })) {
+                ForEach(model.widgets) { widget in
+                    HStack(spacing: 11 * unit) {
+                        Image(systemName: widget.symbol).frame(width: 25 * unit)
+                        Text(widget.title)
+                    }.padding(.horizontal, 7 * unit)
+                        .font(.system(size: 23 * min(size, 1.15 * unit), weight: .medium))
+                        .lineLimit(1).minimumScaleFactor(0.74)
+                        .padding(.vertical, 11 * unit).tag(widget.id)
                 }
-            }.frame(width: 226 * unit)
+            }
+            .listStyle(.sidebar).scrollContentBackground(.hidden)
+            .frame(width: 232 * unit)
             if let widget = model.selectedWidget {
                 VStack(alignment: .leading, spacing: 13 * unit) {
                     Text(widget.title).font(.system(size: 29 * size, weight: .semibold))
-                    Text(widget.subtitle ?? "").font(.system(size: 23 * size)).foregroundColor(Theme.muted)
+                    if widget.kind != "timer", let subtitle = widget.subtitle, !subtitle.isEmpty {
+                        Text(subtitle).font(.system(size: 21 * size)).foregroundColor(Theme.muted)
+                    }
                     Rectangle().fill(Theme.line).frame(height: 1)
                     WidgetContent(model: model, widget: widget, unit: unit).id(widget.id)
                     if let error = model.storageError ?? model.registryEditError ?? model.toolError { Text(error).font(.system(size: 21 * size)).foregroundColor(Theme.amber) }
@@ -60,34 +62,53 @@ struct WidgetContent: View {
         }
     }
     var timer: some View {
-        ScrollView {
-        VStack(alignment: .leading, spacing: 11 * unit) {
-            HStack(spacing: 10 * unit) {
-                ForEach(widget.presets ?? [5,25,50], id: \.self) { minutes in
-                    Button("\(minutes) 分钟") { model.startTimer(widget.id, minutes: minutes) }
-                        .font(.system(size: 24 * size)).buttonStyle(ControlStyle())
+        let paused = state.timerEnd == nil && !state.timerFinished && state.timerRemaining < state.timerDuration
+        let label = state.timerFinished ? "已完成" : (state.timerEnd == nil ? (paused ? "已暂停" : "待开始") : (state.timerPhase == "break" ? "休息中" : "专注中"))
+        let font = min(1.15 * unit, max(0.9 * unit, size))
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 16 * unit) {
+                HStack(alignment: .firstTextBaseline, spacing: 15 * unit) {
+                    Text(countdownText(remaining)).font(.system(size: 66 * font, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                    Text(label).font(.system(size: 22 * font, weight: .medium)).foregroundColor(Theme.accent)
+                    Spacer(minLength: 0)
+                    if state.timerEnd != nil || paused {
+                        Button { model.toggleTimer(widget.id) } label: {
+                            Image(systemName: paused ? "play.fill" : "pause.fill").font(.system(size: 19 * font))
+                        }.monitorButton(size: font, primary: true, icon: true)
+                            .accessibilityLabel(paused ? "继续计时" : "暂停计时")
+                    }
+                    Button { model.resetTimer(widget.id) } label: {
+                        Image(systemName: "arrow.counterclockwise").font(.system(size: 19 * font))
+                    }.monitorButton(size: font, icon: true).accessibilityLabel("重置计时").help("重置")
                 }
-            }
-            HStack(spacing: 10 * unit) {
-                TextField("分钟", text: $customMinutes).textFieldStyle(.roundedBorder).controlSize(.large)
-                    .frame(width: 110 * unit).accessibilityLabel("自定义计时分钟数")
-                Text("分钟").foregroundColor(Theme.muted)
-                Button("开始专注") { if let minutes = Int(customMinutes) { model.startTimer(widget.id, minutes: minutes) } }
-                    .buttonStyle(ControlStyle(selected: true)).disabled(!(1...1440).contains(Int(customMinutes) ?? 0))
-                Button("休息 5 分钟") { model.startTimer(widget.id, minutes: 5, phase: "break") }.buttonStyle(ControlStyle())
-            }.font(.system(size: 24 * size))
-            HStack(alignment: .firstTextBaseline, spacing: 15 * unit) {
-                Text(countdownText(remaining)).font(.system(size: 68 * size, weight: .medium, design: .monospaced)).tracking(-3)
-                Text(state.timerFinished ? "已完成" : (state.timerEnd == nil ? (state.timerRemaining < state.timerDuration ? "已暂停" : "待开始") : (state.timerPhase == "break" ? "休息中" : "专注中")))
-                    .font(.system(size: 26 * size, weight: .medium)).foregroundColor(Theme.accent)
-            }
-            ProgressView(value: min(1, max(0, 1 - remaining / max(1, state.timerDuration)))).tint(Theme.accent)
-            HStack(spacing: 12 * unit) {
-                Button(state.timerEnd == nil ? "开始 / 继续" : "暂停") { model.toggleTimer(widget.id) }
-                    .buttonStyle(ControlStyle(selected: true))
-                Button("重置") { model.resetTimer(widget.id) }.buttonStyle(ControlStyle())
-            }.font(.system(size: 26 * size, weight: .medium))
-        }.padding(.bottom, 3 * unit)
+                ProgressView(value: min(1, max(0, 1 - remaining / max(1, state.timerDuration)))).tint(Theme.accent)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10 * unit) {
+                        ForEach(widget.presets ?? [5,25,50], id: \.self) { minutes in
+                            Button {
+                                customMinutes = String(minutes)
+                                model.startTimer(widget.id, minutes: minutes)
+                            } label: {
+                                Text("\(minutes) 分钟").font(.system(size: 19 * font))
+                            }.monitorButton(size: font).fixedSize()
+                        }
+                    }.padding(.vertical, 4 * unit)
+                }
+                HStack(spacing: 12 * unit) {
+                    TextField("分钟", text: $customMinutes).textFieldStyle(.roundedBorder).controlSize(.large)
+                        .frame(width: 105 * unit).accessibilityLabel("自定义计时分钟数")
+                    Text("分钟").foregroundColor(Theme.muted)
+                    Button {
+                        if let minutes = Int(customMinutes) { model.startTimer(widget.id, minutes: minutes) }
+                    } label: {
+                        Label("开始专注", systemImage: "play.fill").font(.system(size: 19 * font))
+                    }.monitorButton(size: font, primary: true).disabled(!(1...1440).contains(Int(customMinutes) ?? 0))
+                    Button { model.startTimer(widget.id, minutes: 5, phase: "break") } label: {
+                        Text("休息 5 分钟").font(.system(size: 19 * font))
+                    }.monitorButton(size: font)
+                }.font(.system(size: 21 * font))
+            }.padding(.vertical, 6 * unit)
         }.onAppear { customMinutes = String(max(1, Int(state.timerDuration / 60))) }
     }
     var note: some View {

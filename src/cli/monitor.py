@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Local, read-only Codex rollout monitor. No hooks or network requests."""
+"""Local session monitor. No network requests."""
 import argparse
-import datetime
 import json
 import os
 import re
 from pathlib import Path
 import sqlite3
 import time
+from sessions import LocalSessions, external_task, seconds
 
 ROOT = Path(os.environ.get('SMALL_SCREEN_STATUS_ROOT', str(Path.home() / 'Library/Application Support/SmallScreenStatus')))
 ACTIVE = {'running', 'waiting'}
@@ -21,25 +21,13 @@ def read_dsh_tasks(now, home=None):
         if path.stat().st_size > 2 * 1024 * 1024:
             return []
         data = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(data, dict) or abs(now - data.get('heartbeat', 0)) > 5:
+        if not isinstance(data, dict) or abs(now - seconds(data.get('heartbeat'))) > 5:
             return []
         rows = data.get('tasks', [])
         if not isinstance(rows, list):
             return []
-        tasks = []
-        for row in rows:
-            if not isinstance(row, dict) or row.get('source') != 'DSH':
-                continue
-            if not isinstance(row.get('id'), str) or not isinstance(row.get('sessionId'), str):
-                continue
-            if not all(isinstance(row.get(key), (int, float)) for key in ('started', 'updated')):
-                continue
-            if row.get('status') not in {'running', 'waiting', 'done', 'error', 'interrupted', 'unknown'}:
-                continue
-            tasks.append({key: row.get(key) for key in ('id', 'sessionId', 'title', 'source', 'status', 'stage',
-                                                       'started', 'updated', 'finished', 'detail', 'progress')})
-        return tasks
-    except (OSError, ValueError, TypeError):
+        return [task for row in rows if (task := external_task(row)) and task['source'] == 'DSH']
+    except (OSError, ValueError, TypeError, RecursionError):
         return []
 
 
@@ -69,7 +57,7 @@ def preceding_boundary(path, before):
                     if event.get('type') == 'event_msg' and (event.get('payload') or {}).get('type') in ('task_started', 'task_complete', 'turn_aborted'):
                         event['_file_offset'] = offset
                         return event
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
                     pass
     return None
 
@@ -78,17 +66,14 @@ def atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + f'.{os.getpid()}.tmp')
-    temp.write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')
+    with temp.open('w', encoding='utf-8') as f:
+        os.fchmod(f.fileno(), 0o600)
+        json.dump(value, f, ensure_ascii=True, allow_nan=False)
     temp.replace(path)
 
 
 def timestamp(value, fallback=0):
-    if isinstance(value, (int, float)):
-        return float(value)
-    try:
-        return datetime.datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
-    except (ValueError, TypeError, AttributeError):
-        return fallback
+    return seconds(value, fallback)
 
 
 def stage(name):
@@ -108,6 +93,7 @@ class Rollout:
     def __init__(self, thread_id, path, title):
         self.id, self.path, self.title = thread_id, Path(path), title
         self.offset = 0
+        self.inode = None
         self.initial = True
         self.task = None
         self.pending = {}
@@ -117,12 +103,12 @@ class Rollout:
         typ = payload.get('type')
         call = payload.get('call_id')
         name = payload.get('name', '').split('.')[-1].split('__')[-1]
-        if typ == 'function_call' and call and name in {'request_user_input', 'request_user_input_async', 'request_permissions'}:
+        if typ == 'function_call' and isinstance(call, str) and call and name in {'request_user_input', 'request_user_input_async', 'request_permissions'}:
             try:
                 args = json.loads(payload.get('arguments', '{}'))
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
                 return
-            if not isinstance(args, dict):
+            if not isinstance(args, dict) or not isinstance(args.get('questions', []), list):
                 return
             questions = []
             if name == 'request_permissions':
@@ -135,7 +121,8 @@ class Rollout:
                     if not isinstance(text, str):
                         continue
                     options = []
-                    for option in q.get('options', [])[:20]:
+                    items = q.get('options')
+                    for option in (items[:20] if isinstance(items, list) else []):
                         if isinstance(option, str):
                             options.append(dict(label=option[:512], description=''))
                         elif isinstance(option, dict) and isinstance(option.get('label'), str):
@@ -148,7 +135,7 @@ class Rollout:
             # Async acknowledgement is not a human answer. Failed delivery is resolved.
             try:
                 output = json.loads(payload.get('output', ''))
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
                 output = None
             if not (self.pending[call]['async_request'] and isinstance(output, dict) and output.get('accepted') is True):
                 self.pending.pop(call, None)
@@ -229,10 +216,12 @@ class Rollout:
 
     def poll(self):
         try:
-            size = self.path.stat().st_size
-            if size < self.offset:
+            stat = self.path.stat()
+            size = stat.st_size
+            if self.inode != stat.st_ino or size < self.offset:
                 self.offset, self.task, self.initial = 0, None, True
                 self.pending.clear()
+            self.inode = stat.st_ino
             with self.path.open('rb') as f:
                 # Recover the actual boundary of a long turn, then read its bounded tail.
                 if self.initial and size > 2 * 1024 * 1024:
@@ -258,7 +247,7 @@ class Rollout:
                                         e = json.loads(line)
                                         if e.get('type') == 'response_item':
                                             self.interactions(e.get('payload') or {}, timestamp(e.get('timestamp'), time.time()))
-                                    except (ValueError, TypeError):
+                                    except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
                                         pass
                             self.publish_interactions()
                 self.initial = False
@@ -271,7 +260,7 @@ class Rollout:
                         break
                     try:
                         self.consume(json.loads(line))
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
                         pass
                     self.offset = f.tell()
         except OSError:
@@ -279,7 +268,11 @@ class Rollout:
 
 
 def snapshot(tasks, now, error=None):
-    tasks = [dict(t) for t in tasks if t]
+    unique = {}
+    for task in tasks:
+        if task and (task['id'] not in unique or task['updated'] > unique[task['id']]['updated']):
+            unique[task['id']] = dict(task)
+    tasks = list(unique.values())
     for task in tasks:
         # Don't silently call a stalled or abandoned session complete.
         if task['status'] in ACTIVE and not task.get('interactions') and now - task['updated'] > 1800:
@@ -299,6 +292,7 @@ def snapshot(tasks, now, error=None):
 def run(root=ROOT, codex_home=None, parent_pid=None):
     home = Path(codex_home or os.environ.get('CODEX_HOME', Path.home() / '.codex'))
     watchers = {}
+    sessions = LocalSessions(root)
     next_discovery = 0
     error = None
     while True:
@@ -310,11 +304,16 @@ def run(root=ROOT, codex_home=None, parent_pid=None):
             try:
                 with sqlite3.connect(f'file:{home / "state_5.sqlite"}?mode=ro', uri=True, timeout=.3) as conn:
                     # Codex stores the sidebar title in name; title is the first prompt.
-                    rows = conn.execute("SELECT id, rollout_path, COALESCE(NULLIF(TRIM(name), ''), title) "
+                    fields = {r[1] for r in conn.execute('PRAGMA table_info(threads)')}
+                    label = "COALESCE(NULLIF(TRIM(name), ''), title)" if 'name' in fields else "title"
+                    rows = conn.execute(f"SELECT id, rollout_path, {label} "
                                         'FROM threads WHERE archived=0 AND updated_at >= ? '
                                         'ORDER BY updated_at DESC', (now - 86400,)).fetchall()
                 for tid, path, title in rows:
-                    if tid not in watchers:
+                    if not isinstance(path, str) or not isinstance(tid, str):
+                        continue
+                    title = title if isinstance(title, str) else None
+                    if tid not in watchers or watchers[tid].path != Path(path):
                         watchers[tid] = Rollout(tid, path, ' '.join((title or 'Codex 任务').split())[:512])
                     else:
                         watchers[tid].title = ' '.join((title or 'Codex 任务').split())[:512]
@@ -328,22 +327,33 @@ def run(root=ROOT, codex_home=None, parent_pid=None):
         for watcher in watchers.values():
             watcher.poll()
         tasks = [w.task for w in watchers.values() if w.task]
-        tasks.extend(read_dsh_tasks(now))
+        reported = read_dsh_tasks(now)
         for path in (root / 'tasks').glob('*.json'):
             try:
-                task = json.loads(path.read_text())
+                if path.stat().st_size > 2 * 1024 * 1024:
+                    continue
+                raw = json.loads(path.read_text())
+                task = external_task(raw)
+                if not task or task['source'] == 'DSH':
+                    continue
                 if task.get('source') == '脚本' and task['status'] in ACTIVE:
                     try:
-                        os.kill(int(task['pid']), 0)
-                    except (ProcessLookupError, ValueError, KeyError):
+                        pid = int(raw['pid'])
+                        if pid <= 0:
+                            raise ValueError
+                        os.kill(pid, 0)
+                    except (ProcessLookupError, ValueError, TypeError, OverflowError, KeyError):
                         task.update(status='unknown', stage='进程已退出', updated=now, finished=now,
                                     detail='没有收到退出结果，请检查脚本。')
-                        atomic_json(path, task)
+                        atomic_json(path, dict(raw, **task))
                 if now - task.get('updated', 0) < 86400 or task.get('status') in ACTIVE:
-                    tasks.append(task)
-            except (ValueError, KeyError, OSError):
+                    reported.append(task)
+            except (ValueError, KeyError, OSError, RecursionError):
                 pass
-        atomic_json(root / 'state.json', snapshot(tasks, now, error))
+        tasks.extend(sessions.merge(reported, now))
+        state = snapshot(tasks, now, error)
+        state['sourceInfo'] = sessions.info
+        atomic_json(root / 'state.json', state)
         time.sleep(.5)
 
 

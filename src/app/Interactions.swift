@@ -9,13 +9,11 @@ struct InteractionWorkspace: View {
         let size = unit * model.scale
         VStack(alignment: .leading, spacing: 12 * unit) {
             HStack {
-                Button("待处理 \(model.questionCount)") { composing = false }
-                    .buttonStyle(ControlStyle(selected: !composing))
-                    .accessibilityLabel("查看待处理问题")
-                Button("提问 / 追加指令") { composing = true }
-                    .buttonStyle(ControlStyle(selected: composing))
+                PageSegments(titles: ["待处理", "追加指令"], label: "操作", selection: composing ? 1 : 0) {
+                    composing = $0 == 1
+                }.frame(width: 244 * unit, height: 38 * unit)
                 Spacer()
-                Text(composing ? "复制后在对话中粘贴并提交" : "小屏提问可直接提交").foregroundColor(Theme.muted)
+                if composing { Text("复制后在对话中粘贴并提交").foregroundColor(Theme.muted) }
             }.font(.system(size: 23 * size))
             if composing {
                 composer(size: size)
@@ -29,11 +27,18 @@ struct InteractionWorkspace: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20 * unit) {
-                        ForEach(model.attentionTasks) { task in
+                        ForEach(model.reviewTasks) { task in
                             HStack {
+                                HarnessLabel(source: task.source, size: 20 * size)
                                 Text(task.title).font(.system(size: 27 * size, weight: .semibold))
                                 Spacer()
-                                Button("打开对话") { model.open(task) }.buttonStyle(ControlStyle())
+                                Button { model.open(task) } label: {
+                                    Text(task.openLabel).font(.system(size: 20 * size, weight: .medium))
+                                }.monitorButton(size: size)
+                            }
+                            if (task.interactions ?? []).isEmpty {
+                                Text("\(task.stage)，请在原会话中处理。")
+                                    .font(.system(size: 23 * size)).foregroundColor(Theme.amber)
                             }
                             ForEach(task.interactions ?? []) { request in
                                 ForEach(request.questions) { question in
@@ -54,7 +59,7 @@ struct InteractionWorkspace: View {
                 HStack(spacing: 9 * unit) {
                     ForEach(candidates) { task in
                         Button { targetID = task.id } label: {
-                            Text("\((model.orderedIDs.firstIndex(of: task.id) ?? 0) + 1)  \(task.title)")
+                            Text("\((model.tasks.firstIndex(where: { $0.id == task.id }) ?? 0) + 1)  \(task.title)")
                                 .lineLimit(1).frame(maxWidth: 250 * unit)
                         }.buttonStyle(ControlStyle(selected: task.id == target?.id))
                             .accessibilityLabel("指令目标：\(task.title)")
@@ -97,7 +102,7 @@ struct QuestionCard: View {
             Text(request.kind == "approval" ? "权限确认" : question.title)
                 .font(.system(size: 23 * size, weight: .semibold)).foregroundColor(Theme.amber)
             Text(question.text).font(.system(size: 27 * size, weight: .medium)).fixedSize(horizontal: false, vertical: true)
-            Text(request.kind == "small_screen" ? (request.questions.count == 1 ? "点选选项直接提交；也可以输入自定义回答" : "完成全部问题后，一次提交回答") : "内置提问：选择后需复制到原对话提交")
+            Text(request.kind == "approval" ? "请在原对话中查看权限并决定。" : request.kind == "small_screen" ? (request.questions.count == 1 ? "点选选项直接提交；也可以输入自定义回答" : "完成全部问题后，一次提交回答") : "内置提问：选择后需复制到原对话提交")
                 .font(.system(size: 21 * size)).foregroundColor(Theme.muted)
             ForEach(Array(question.options.enumerated()), id: \.offset) { index, option in
                 Button {

@@ -6,10 +6,11 @@ struct WorkTask: Codable, Identifiable, Equatable {
     let title: String
     let source: String
     let sessionId: String?
-    init(_ task: TaskInfo) { id = task.id; title = task.title; source = task.source; sessionId = task.sessionId }
+    let transcript: String?
+    init(_ task: TaskInfo) { id = task.id; title = task.title; source = task.source; sessionId = task.sessionId; transcript = task.transcript }
     var task: TaskInfo {
         TaskInfo(id: id, title: title, source: source, status: "done", stage: "", started: 0,
-                 updated: 0, finished: nil, detail: nil, progress: nil, sessionId: sessionId)
+                 updated: 0, finished: nil, detail: nil, progress: nil, sessionId: sessionId, transcript: transcript)
     }
 }
 
@@ -44,7 +45,7 @@ struct WorkbenchState: Codable, Equatable {
 
 extension Model {
     var quickTarget: TaskInfo? {
-        pinnedTask ?? (tasks.count == 1 ? tasks.first : nil)
+        pinnedTask ?? (tab == "tasks" ? boardTarget.flatMap { cache[$0] } : nil) ?? (tasks.count == 1 ? tasks.first : nil)
     }
     var unreadResults: Int { workbench.results.filter { !$0.read }.count }
     var pendingReminders: [WorkReminder] { workbench.reminders.filter { !$0.delivered } }
@@ -55,7 +56,7 @@ extension Model {
         runningTimer ?? widgets.first { $0.kind == "timer" }
     }
     func presentQuickPanel(_ panel: String) {
-        guard attentionAlert == nil else { notify("请先处理或关闭当前提示，再使用快捷入口"); return }
+        guard modalAlert == nil else { notify("请先处理或关闭当前提示，再使用快捷入口"); return }
         guard displayAvailable else { notify("请先从菜单栏选择可用的显示屏"); return }
         quickPanel = panel
         onShow?()
@@ -105,7 +106,7 @@ extension Model {
                 next.reminders[index].delivered = true
                 // Use the same event ID as ordinary completion alerts to avoid duplicates.
                 alerts.enqueue(AttentionAlert(id: "result/\(key)", kind: .completion,
-                                              title: task.title, targetID: task.id, created: now), now: now)
+                                              title: task.title, targetID: task.id, source: task.source, created: now), now: now)
                 notify("你关注的任务已完成 · \(task.title)")
             }
         }
@@ -132,7 +133,7 @@ extension Model {
         guard saveWorkbench(next) else { return }
         for reminder in due {
             alerts.enqueue(AttentionAlert(id: "reminder/\(reminder.id)", kind: .reminder,
-                                          title: reminder.task.title, targetID: reminder.task.id, created: now), now: now)
+                                          title: reminder.task.title, targetID: reminder.task.id, source: reminder.task.source, created: now), now: now)
         }
     }
     func snoozeReminder(_ alert: AttentionAlert) {
@@ -142,6 +143,11 @@ extension Model {
     func openRememberedTask(_ id: String) {
         if let live = cache[id] { open(live) }
         else if let saved = workbench.reminders.last(where: { $0.task.id == id })?.task { open(saved.task) }
+    }
+    func markAllResultsRead() {
+        var next = workbench
+        for i in next.results.indices { next.results[i].read = true }
+        _ = saveWorkbench(next)
     }
     func markResultRead(_ id: String) {
         var next = workbench
@@ -171,37 +177,47 @@ extension Model {
 }
 
 struct QuickActionBar: View {
+    @Environment(\.accessibilityReduceTransparency) private var opaque
     @ObservedObject var model: Model
     let size: CGFloat
     var body: some View {
-        HStack(spacing: 8 * size) {
-            if model.questionCount > 0 {
-                Button { model.tab = "interactions" } label: { Label("待回答 \(model.questionCount)", systemImage: "bubble.left") }
-                    .foregroundColor(Theme.amber)
-            }
+        HStack(spacing: 16 * size) {
             if let timer = model.quickTimer {
                 let state = model.widgetState(timer.id)
-                HStack(spacing: 6 * size) {
+                HStack(spacing: 0) {
                     Button { model.presentQuickPanel("timer") } label: {
                         Label(state.timerEnd != nil ? countdownText(max(0, (state.timerEnd ?? 0) - model.now.timeIntervalSince1970)) : "番茄钟", systemImage: "timer")
                             .monospacedDigit()
                     }.help("番茄钟 · ⌃⌥⌘P")
                     Button {
-                    if state.timerEnd == nil && (state.timerFinished || state.timerRemaining == state.timerDuration) {
-                        model.startTimer(timer.id, minutes: 25)
-                    } else { model.toggleTimer(timer.id) }
-                    } label: { Image(systemName: state.timerEnd == nil ? "play.fill" : "pause.fill") }
-                    .accessibilityLabel(state.timerEnd == nil ? "开始或继续番茄钟" : "暂停番茄钟")
-                }
+                        if state.timerEnd == nil && (state.timerFinished || state.timerRemaining == state.timerDuration) {
+                            model.startTimer(timer.id, minutes: 25)
+                        } else { model.toggleTimer(timer.id) }
+                    } label: { Image(systemName: state.timerEnd == nil ? "play.fill" : "pause.fill").font(.system(size: 16 * size)) }
+                        .accessibilityLabel(state.timerEnd == nil ? "开始或继续番茄钟" : "暂停番茄钟")
+                }.padding(.horizontal, 6 * size).padding(.vertical, 3 * size)
+                    .controlGlass(28 * size, opaque: opaque)
             }
-            Button { model.presentQuickPanel("note") } label: { Label("记一句", systemImage: "square.and.pencil") }.help("随手记 · ⌃⌥⌘N")
-            Button { model.presentQuickPanel("results") } label: { Label("产物\(model.unreadResults > 0 ? " \(model.unreadResults)" : "")", systemImage: "tray") }
-                .foregroundColor(model.unreadResults > 0 ? Theme.accent : Theme.muted)
+            HStack(spacing: 4 * size) {
+                Button { model.presentQuickPanel("note") } label: {
+                    Label("记一句", systemImage: "square.and.pencil")
+                }.help("随手记 · ⌃⌥⌘N")
+                Button { model.presentQuickPanel("results") } label: {
+                    Label("产物", systemImage: "tray")
+                        .overlay(alignment: .topTrailing) {
+                            if model.unreadResults > 0 {
+                                Circle().fill(Theme.accent).frame(width: 6 * size, height: 6 * size).offset(x: 7 * size)
+                            }
+                        }
+                }
+                .accessibilityLabel("产物，\(model.unreadResults) 条未读")
                 .help("完成产物 · ⌃⌥⌘R")
-            Button { model.presentQuickPanel("remind") } label: {
-                Label("稍后\(model.pendingReminders.isEmpty ? "" : " \(model.pendingReminders.count)")", systemImage: "bell")
-            }.help("稍后提醒 · ⌃⌥⌘B")
-        }.buttonStyle(ControlStyle()).fixedSize(horizontal: true, vertical: false)
+                Button { model.presentQuickPanel("remind") } label: {
+                    Label("稍后\(model.pendingReminders.isEmpty ? "" : " \(model.pendingReminders.count)")", systemImage: "bell")
+                }.help("稍后提醒 · ⌃⌥⌘B")
+            }.padding(.horizontal, 6 * size).padding(.vertical, 3 * size)
+                .controlGlass(28 * size, opaque: opaque)
+        }.buttonStyle(BarButton(size: size)).fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -211,10 +227,10 @@ struct QuickPanel: View {
     @State private var taskID = ""
     @State private var choosingTask = false
     var size: CGFloat { unit * model.scale }
-    var panel: String { model.quickPanel ?? "note" }
+    let panel: String
     var body: some View {
         ZStack {
-            Theme.background.opacity(0.96)
+            Color.clear.contentShape(Rectangle()).onTapGesture { model.quickPanel = nil }
             VStack(alignment: .leading, spacing: 15 * unit) {
                 HStack {
                     Text(panel == "note" ? "随手记" : (panel == "results" ? "完成产物" : (panel == "timer" ? "番茄钟" : (panel == "sources" ? "任务来源" : "稍后提醒"))))
@@ -226,6 +242,9 @@ struct QuickPanel: View {
                     HStack {
                         Button { choosingTask.toggle() } label: {
                             HStack {
+                                if let task = model.cache[taskID] {
+                                    HarnessLabel(source: task.source, size: 19 * size)
+                                }
                                 Text(model.cache[taskID]?.title ?? "选择关联任务").lineLimit(1)
                                 Spacer()
                                 Image(systemName: choosingTask ? "chevron.up" : "chevron.down")
@@ -243,11 +262,9 @@ struct QuickPanel: View {
                 }
                 else { remindersContent }
                 if let error = model.storageError { Text(error).foregroundColor(Theme.amber).font(.system(size: 18 * size)) }
-            }.padding(24 * unit).background(Theme.surface).cornerRadius(18 * unit)
-                .overlay(RoundedRectangle(cornerRadius: 18 * unit).stroke(Theme.line))
+            }.padding(28 * unit).displayGlass(32 * unit, strong: true)
                 .padding(24 * unit)
         }.onAppear { taskID = model.quickTarget?.id ?? "" }
-        .id(panel)
         .foregroundColor(Theme.ink)
     }
     var taskChoices: some View {
@@ -258,24 +275,41 @@ struct QuickPanel: View {
                 }.buttonStyle(ControlStyle(selected: taskID.isEmpty))
                 ForEach(model.tasks) { task in
                     Button { taskID = task.id; choosingTask = false } label: {
-                        Text(task.title).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 12 * size) {
+                            HarnessLabel(source: task.source, size: 19 * size, selected: taskID == task.id)
+                            Text(task.title).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }.buttonStyle(ControlStyle(selected: taskID == task.id))
                 }
             }
         }.frame(maxHeight: .infinity)
     }
     var sourceChoices: some View {
-        VStack(spacing: 16 * unit) {
-            ForEach(["Codex", "DSH", "脚本"], id: \.self) { source in
-                Button { model.toggleSource(source) } label: {
-                    HStack {
-                        Text(source)
-                        Spacer()
-                        Image(systemName: model.sourceEnabled(source) ? "checkmark.circle.fill" : "circle")
-                    }.frame(maxWidth: .infinity).padding(.vertical, 7 * unit)
-                }.buttonStyle(ControlStyle(selected: model.sourceEnabled(source)))
+        ScrollView {
+            VStack(spacing: 10 * unit) {
+                ForEach(Model.supportedSources, id: \.self) { source in
+                    HStack(spacing: 16 * unit) {
+                        Button { model.toggleSource(source) } label: {
+                            HStack(spacing: 14 * unit) {
+                                Image(systemName: model.sourceEnabled(source) ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(model.sourceEnabled(source) ? Theme.accent : Theme.muted)
+                                HarnessLabel(source: source, size: 23 * size)
+                                Spacer()
+                                Text(model.state?.sourceInfo?[source] ?? "").font(.system(size: 18 * size)).foregroundColor(Theme.muted)
+                            }.frame(maxWidth: .infinity)
+                        }.buttonStyle(ControlStyle())
+                        if source == "DSH" || source == "Claude Code" {
+                            Toggle("补读日志", isOn: Binding(get: { model.logSources.contains(source) },
+                                set: { model.setLogSource(source, enabled: $0) }))
+                                .toggleStyle(.switch).font(.system(size: 21 * size)).fixedSize()
+                                .accessibilityLabel("\(source) 补读本机会话日志")
+                        }
+                    }
+                }
+                Text("勾选来源控制显示。开启补读后，小屏只读近一天更新的本机会话，提取标题、状态和公开进展。")
+                    .font(.system(size: 18 * size)).foregroundColor(Theme.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8 * unit)
             }
-            Spacer(minLength: 0)
         }
     }
     var noteContent: some View {
@@ -296,7 +330,10 @@ struct QuickPanel: View {
                             Text(note.text).font(.system(size: 22 * size)).textSelection(.enabled)
                             HStack {
                                 Text(note.created, style: .date); Text(note.created, style: .time)
-                                if let task = note.task { Text("· \(task.title)").lineLimit(1) }
+                                if let task = note.task {
+                                    HarnessLabel(source: task.source, size: 16 * size)
+                                    Text(task.title).lineLimit(1)
+                                }
                             }.font(.system(size: 16 * size)).foregroundColor(Theme.muted)
                         }
                         Divider()
@@ -308,6 +345,13 @@ struct QuickPanel: View {
     var resultsContent: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14 * unit) {
+                if model.unreadResults > 0 {
+                    HStack {
+                        Text("\(model.unreadResults) 条未读").foregroundColor(Theme.muted)
+                        Spacer()
+                        Button("全部标为已读") { model.markAllResultsRead() }.buttonStyle(ControlStyle())
+                    }.font(.system(size: 22 * size))
+                }
                 if model.workbench.results.isEmpty {
                     Text("新完成的任务会留在这里；脚本可上报文件，或手动关联产物。")
                         .font(.system(size: 24 * size)).foregroundColor(Theme.muted).padding(.vertical, 30 * unit)
@@ -316,6 +360,7 @@ struct QuickPanel: View {
                     VStack(alignment: .leading, spacing: 10 * unit) {
                         HStack {
                             if !result.read { Circle().fill(Theme.accent).frame(width: 7 * unit, height: 7 * unit) }
+                            HarnessLabel(source: result.task.source, size: 19 * size)
                             Text(result.task.title).font(.system(size: 25 * size, weight: .medium)).lineLimit(1)
                             Spacer()
                             Text(result.created, style: .time).foregroundColor(Theme.muted)
@@ -326,7 +371,7 @@ struct QuickPanel: View {
                             }.buttonStyle(ControlStyle()).help(path)
                         }
                         HStack {
-                            Button("打开对话 / 记录") { model.open(result.task.task) }.buttonStyle(ControlStyle())
+                            Button(result.task.task.openLabel) { model.open(model.cache[result.task.id] ?? result.task.task) }.buttonStyle(ControlStyle())
                             Button("关联文件或目录") { model.linkArtifact(result.id) }.buttonStyle(ControlStyle())
                             if !result.read { Button("标记已看") { model.markResultRead(result.id) }.buttonStyle(ControlStyle()) }
                         }
@@ -352,6 +397,7 @@ struct QuickPanel: View {
                 VStack(alignment: .leading, spacing: 16 * unit) {
                     ForEach(model.pendingReminders) { reminder in
                         HStack {
+                            HarnessLabel(source: reminder.task.source, size: 18 * size)
                             Text(reminder.task.title).lineLimit(1)
                             Spacer()
                             if let deadline = reminder.deadline { Text(countdownText(max(0, deadline.timeIntervalSince(model.now)))).monospacedDigit() }

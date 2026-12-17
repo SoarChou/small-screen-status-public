@@ -11,6 +11,7 @@ struct AttentionAlert: Identifiable, Equatable {
     let kind: AttentionKind
     let title: String
     let targetID: String
+    var source: String? = nil
     var requestID: String? = nil
     var created: Date
     var expires: Date? = nil
@@ -39,13 +40,13 @@ final class AttentionCoordinator {
         for task in tasks {
             for request in task.interactions ?? [] {
                 enqueue(AttentionAlert(id: "question/\(task.id)/\(request.id)", kind: .question, title: task.title,
-                                       targetID: task.id, requestID: request.id, created: now), now: now)
+                                       targetID: task.id, source: task.source, requestID: request.id, created: now), now: now)
             }
             if baseline, ["done", "error", "interrupted"].contains(task.status),
                let old = statuses[task.id], !["done", "error", "interrupted"].contains(old) {
                 let key = "result/\(task.id)/\(task.finished ?? task.updated)"
                 enqueue(AttentionAlert(id: key, kind: task.status == "done" ? .completion : .failure,
-                                       title: task.title, targetID: task.id, created: now), now: now)
+                                       title: task.title, targetID: task.id, source: task.source, created: now), now: now)
             }
             statuses[task.id] = task.status
         }
@@ -70,10 +71,14 @@ final class AttentionCoordinator {
 }
 
 extension Model {
+    var modalAlert: AttentionAlert? {
+        attentionAlert?.kind == .completion ? nil : attentionAlert
+    }
     func syncAttention() {
         let previous = attentionAlert
-        if previous == nil, alerts.active != nil { attentionStarted = now }
-        if alerts.active == nil, let started = attentionStarted {
+        let modal = alerts.active != nil && alerts.active?.kind != .completion
+        if modal, attentionStarted == nil { attentionStarted = now }
+        if !modal, let started = attentionStarted {
             if let until = pinUntil { pinUntil = until.addingTimeInterval(max(0, now.timeIntervalSince(started))) }
             attentionStarted = nil
         }
@@ -83,7 +88,7 @@ extension Model {
             savedAlertRevision = alerts.revision
             if let data = try? JSONEncoder().encode(alerts.seen) { try? data.write(to: root.appendingPathComponent("attention-seen.json"), options: .atomic) }
         }
-        if let alert = attentionAlert, previous?.id != alert.id { onShow?() }
+        if let alert = modalAlert, previous?.id != alert.id { onShow?() }
     }
     func dismissAttention() { alerts.dismiss(now: now); syncAttention() }
     func closeAttention() { alerts.clear(); syncAttention() }

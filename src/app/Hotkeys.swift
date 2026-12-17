@@ -57,7 +57,7 @@ final class Hotkeys {
         switch action {
         case "open": model.open(position: position)
         case "pin": model.pin(position: position)
-        case "overview": model.clearPin(); model.tab = "tasks"; model.onShow?(); model.writeDiagnostics()
+        case "overview": model.overview(); model.onShow?(); model.writeDiagnostics()
         case "note", "results", "remind", "timer": model.presentQuickPanel(action)
         default: model.toggleTab()
         }

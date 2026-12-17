@@ -145,7 +145,8 @@ class MonitorTests(unittest.TestCase):
                 path.write_text(json.dumps(record) + '\n')
                 conn.execute('INSERT INTO threads VALUES (?,?,?,?,?,?)', (str(i), str(path), f'首条问题{i}', 0, now, f'任务标题{i}'))
         process = subprocess.Popen([sys.executable, str(CLI / 'monitor.py'),
-                                    '--root', str(output), '--codex-home', str(home), '--parent-pid', str(os.getpid())])
+                                    '--root', str(output), '--codex-home', str(home), '--parent-pid', str(os.getpid())],
+                                   env=dict(os.environ, DSH_HOME=str(home)))
         try:
             deadline = time.monotonic() + 5
             while not (output / 'state.json').exists() and time.monotonic() < deadline:

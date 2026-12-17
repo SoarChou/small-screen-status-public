@@ -102,20 +102,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard event.window == self?.window else { return event }
             if event.keyCode == 53 {
-                if self?.model.attentionAlert != nil { self?.model.dismissAttention() }
+                if self?.model.modalAlert != nil { self?.model.dismissAttention() }
                 else if self?.model.quickPanel != nil { self?.model.quickPanel = nil }
-                else if !(self?.window.firstResponder is NSTextView) { self?.hideWindow() }
-                else { return event }
+                else if self?.model.attentionAlert != nil { self?.model.dismissAttention() }
+                else if self?.window.firstResponder is NSTextView { return event }
+                else if self?.model.tab == "interactions" && self?.model.reviewID != nil { self?.model.tab = "tasks" }
+                else if self?.model.pinnedID != nil { self?.model.clearPin() }
+                else { self?.hideWindow() }
                 return nil
             }
-            if self?.window.firstResponder is NSTextView { return event }
+            if self?.window.firstResponder is NSTextView || self?.window.firstResponder is NSSegmentedControl { return event }
+            if let model = self?.model, model.tab == "tasks", model.modalAlert == nil, model.quickPanel == nil,
+               event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+               event.keyCode == 123 || event.keyCode == 124 {
+                model.pageSteps.send(event.keyCode == 123 ? -1 : 1)
+                return nil
+            }
             if event.characters == "+" || event.characters == "=" { self?.larger(); return nil }
             if event.characters == "-" { self?.smaller(); return nil }
             return event
         }
         model.onShow = { [weak self] in
             guard let self = self else { return }
-            if self.model.attentionAlert != nil { self.window.makeFirstResponder(self.window.contentView) }
+            if self.model.modalAlert != nil { self.window.makeFirstResponder(self.window.contentView) }
             self.showWindow()
         }
         model.onSettings = { [weak self] in self?.showSettings() }
@@ -143,7 +152,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editItem.submenu = editMenu; menu.addItem(editItem)
         NSApplication.shared.mainMenu = menu
     }
+    private var shuttingDown = false
+    private var retryDelay: TimeInterval = 1
     func startWorker() {
+        guard !shuttingDown, worker?.isRunning != true else { return }
+        try? workerLog?.close()
         guard let path = Bundle.main.path(forResource: "monitor", ofType: "py", inDirectory: "Scripts") else { return }
         try? FileManager.default.createDirectory(at: model.root, withIntermediateDirectories: true)
         let log = model.root.appendingPathComponent("monitor.log")
@@ -152,10 +165,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workerLog?.seekToEndOfFile()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: UserDefaults.standard.string(forKey: "pythonExecutable") ?? "/usr/bin/python3")
-        process.arguments = [path, "--parent-pid", String(ProcessInfo.processInfo.processIdentifier)]
+        process.arguments = ["-B", path, "--parent-pid", String(ProcessInfo.processInfo.processIdentifier)]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = workerLog ?? FileHandle.nullDevice
-        do { try process.run(); worker = process } catch { NSLog("monitor: %@", error.localizedDescription) }
+        let started = Date()
+        process.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async { self?.retryWorker(since: started) }
+        }
+        do { try process.run(); worker = process }
+        catch { NSLog("monitor: %@", error.localizedDescription); retryWorker(since: started) }
+    }
+    private func retryWorker(since started: Date) {
+        guard !shuttingDown else { return }
+        if Date().timeIntervalSince(started) > 60 { retryDelay = 1 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + retryDelay) { [weak self] in self?.startWorker() }
+        retryDelay = min(30, retryDelay * 2)
     }
     @objc func placeWindow() {
         let screens = NSScreen.screens
@@ -244,7 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showWindow()
         return true
     }
-    @objc func overview() { model.clearPin(); model.tab = "tasks"; showWindow() }
+    @objc func overview() { model.overview(); showWindow() }
     @objc func tools() { model.tab = "tools"; showWindow() }
     @objc func hideWindow() { window.orderOut(nil) }
     @objc func larger() { model.scale = min(1.45, model.scale + 0.1); UserDefaults.standard.set(Double(model.scale), forKey: "fontScale") }
@@ -256,7 +280,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window?.makeFirstResponder(nil)
         model.timer?.invalidate()
         model.saveWidgets(); model.saveReplyDrafts()
-        hotkeys?.stop(); worker?.terminate(); try? workerLog?.close()
+        shuttingDown = true
+        hotkeys?.stop(); if worker?.isRunning == true { worker?.terminate() }; try? workerLog?.close()
         if instanceLock >= 0 { _ = lockFile(instanceLock, LOCK_UN); Darwin.close(instanceLock) }
     }
 }

@@ -176,10 +176,13 @@ struct ScreenSettingsView: View {
                         Text("所选显示屏未连接；连接后自动恢复，也可重新选择").foregroundColor(Theme.amber)
                     }
                 }
-                HStack {
-                    Button("铺满显示屏") { settings.mode = "full"; placement() }.buttonStyle(ControlStyle(selected: settings.mode == "full")).fixedSize()
-                    Button("窗口模式") { settings.mode = "window"; placement() }.buttonStyle(ControlStyle(selected: settings.mode == "window")).fixedSize()
-                }
+                Picker("显示模式", selection: Binding(get: { settings.mode }, set: { mode in
+                    settings.mode = mode
+                    placement()
+                })) {
+                    Text("铺满显示屏").tag("full")
+                    Text("窗口模式").tag("window")
+                }.pickerStyle(.segmented).controlSize(.large).fixedSize()
                 if settings.mode == "window" {
                     Text("窗口位置").font(.system(size: 23, weight: .medium))
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
@@ -206,6 +209,8 @@ struct ScreenSettingsView: View {
                     Text("\(Int(model.scale * 100))%").monospacedDigit()
                     Button("放大") { model.scale = min(1.45, model.scale + 0.1); model.defaults.set(Double(model.scale), forKey: "fontScale") }.buttonStyle(ControlStyle())
                 }
+                Toggle("显示简约表盘", isOn: Binding(get: { !model.digitalOnly }, set: { if $0 == model.digitalOnly { model.toggleDial() } }))
+                    .toggleStyle(.switch)
                 Toggle("使用旧版工具栏", isOn: Binding(get: { model.classicToolbar }, set: { model.classicToolbar = $0; model.defaults.set($0, forKey: "classicToolbar") }))
                     .toggleStyle(.switch)
                 HStack {

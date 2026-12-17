@@ -1,16 +1,18 @@
 import Cocoa
+import Combine
 import SwiftUI
 
 enum Theme {
-    static let background = Color(red: 0.064, green: 0.070, blue: 0.073)
-    static let surface = Color(red: 0.096, green: 0.104, blue: 0.106)
-    static let elevated = Color(red: 0.132, green: 0.143, blue: 0.145)
-    static let ink = Color(red: 0.93, green: 0.93, blue: 0.88)
-    static let muted = Color(red: 0.65, green: 0.69, blue: 0.67)
-    static let accent = Color(red: 0.66, green: 0.82, blue: 0.72)
-    static let line = Color.white.opacity(0.10)
-    static let amber = Color(red: 0.90, green: 0.72, blue: 0.45)
-    static let red = Color(red: 0.91, green: 0.53, blue: 0.47)
+    static let background = Color(red: 0.059, green: 0.064, blue: 0.076)
+    static let surface = Color(red: 0.105, green: 0.111, blue: 0.129)
+    static let elevated = Color(red: 0.159, green: 0.168, blue: 0.19)
+    static let ink = Color(white: 0.967)
+    static let muted = Color(red: 0.665, green: 0.687, blue: 0.725)
+    static let secondary = Color(red: 0.797, green: 0.814, blue: 0.847)
+    static let accent = Color(red: 0.514, green: 0.873, blue: 0.773)
+    static let line = Color.white.opacity(0.095)
+    static let amber = Color(red: 1.0, green: 0.764, blue: 0.416)
+    static let red = Color(red: 1.0, green: 0.516, blue: 0.492)
 }
 
 struct TaskInfo: Decodable, Identifiable {
@@ -27,16 +29,18 @@ struct TaskInfo: Decodable, Identifiable {
     var sessionId: String? = nil
     var interactions: [TaskInteraction]? = nil
     var artifacts: [String]? = nil
+    var transcript: String? = nil
     var color: Color {
         switch status {
         case "waiting", "unknown", "interrupted": return Theme.amber
         case "error": return Theme.red
+        case "done": return Theme.muted
         default: return Theme.accent
         }
     }
     var statusLabel: String {
         switch status {
-        case "done": return source == "Codex" ? "本轮完成" : "执行完成"
+        case "done": return source == "脚本" ? "执行完成" : "本轮完成"
         case "waiting": return "等你操作"
         case "error": return "执行失败"
         case "interrupted": return "已中断"
@@ -44,11 +48,17 @@ struct TaskInfo: Decodable, Identifiable {
         default: return "执行中"
         }
     }
+    var openLabel: String { source == "脚本" || source == "Claude Code" ? "定位记录" : "打开对话" }
+    var resumeCommand: String? {
+        guard source == "Claude Code", UUID(uuidString: id) != nil else { return nil }
+        return "/resume \(id)"
+    }
+    var isActive: Bool { status == "running" || status == "waiting" }
     var threadURL: URL? {
         guard source == "Codex", UUID(uuidString: id) != nil else { return nil }
         return URL(string: "codex://threads/\(id)")
     }
-    func duration(at date: Date) -> String { durationText(max(0, (finished ?? date.timeIntervalSince1970) - started)) }
+    func duration(at date: Date) -> String { durationText(max(0, (finished ?? (isActive ? date.timeIntervalSince1970 : updated)) - started)) }
 }
 
 struct TaskInteraction: Decodable, Identifiable {
@@ -81,6 +91,7 @@ struct Snapshot: Decodable {
     let active_count: Int
     let display_tasks: [TaskInfo]?
     let error: String?
+    var sourceInfo: [String: String]? = nil
 }
 
 struct WidgetDefinition: Codable, Identifiable {
@@ -125,11 +136,21 @@ struct WidgetState: Codable {
 }
 
 final class Model: ObservableObject {
+    /// 任务来源的固定顺序。任务条、来源筛选和“来源”面板都按这个顺序展示。
+    static let supportedSources = ["Codex", "Claude Code", "DSH", "脚本"]
     @Published var state: Snapshot?
     @Published var now = Date()
     @Published var scale: CGFloat = 1
     @Published var displayAvailable = true
-    @Published var tab = "tasks"
+    @Published var tab = "tasks" { didSet { if tab != "interactions" { reviewID = nil } } }
+    @Published var reviewID: String?
+    @Published var logSources: Set<String> = []
+    let pageSteps = PassthroughSubject<Int, Never>()
+    @Published var overviewRevision = 0
+    @Published var taskOrder: TaskOrder = .priority
+    @Published var digitalOnly = false
+    @Published var autoPage = true
+    var boardTarget: String?
     @Published var orderedIDs: [String] = []
     @Published var pinnedID: String?
     @Published var pinUntil: Date?
@@ -173,9 +194,12 @@ final class Model: ObservableObject {
         let saved = defaults.double(forKey: "fontScale")
         scale = saved > 0 ? CGFloat(saved) : 1
         classicToolbar = defaults.bool(forKey: "classicToolbar")
+        taskOrder = TaskOrder(rawValue: defaults.string(forKey: "taskOrder") ?? "") ?? .priority
+        digitalOnly = defaults.bool(forKey: "digitalOnly")
+        autoPage = !defaults.bool(forKey: "pausePaging")
     }
-    @Published var visibleSources: Set<String> = ["Codex", "DSH", "脚本"]
-    private let knownSources = ["Codex", "DSH", "脚本"]
+    @Published var visibleSources: Set<String> = Set(Model.supportedSources)
+    private let knownSources = Model.supportedSources
     var tasks: [TaskInfo] { orderedIDs.compactMap { cache[$0] }.filter { visibleSources.contains($0.source) } }
     var activeCount: Int { tasks.filter { $0.status == "running" || $0.status == "waiting" }.count }
     func sourceEnabled(_ source: String) -> Bool { visibleSources.contains(source) }
@@ -191,12 +215,54 @@ final class Model: ObservableObject {
     var pinnedTask: TaskInfo? { pinnedID.flatMap { cache[$0] } }
     var stale: Bool { state == nil || now.timeIntervalSince1970 - (state?.heartbeat ?? 0) > 5 }
     var selectedWidget: WidgetDefinition? { widgets.first { $0.id == selectedWidgetID } ?? widgets.first }
-    var attentionTasks: [TaskInfo] { tasks.filter { !($0.interactions ?? []).isEmpty } }
-    var questionCount: Int { attentionTasks.reduce(0) { total, task in total + (task.interactions ?? []).reduce(0) { $0 + $1.questions.count } } }
+    var attentionTasks: [TaskInfo] { tasks.filter { $0.status == "waiting" || !($0.interactions ?? []).isEmpty } }
+    var questionCount: Int {
+        attentionTasks.reduce(0) { total, task in
+            total + max(1, (task.interactions ?? []).reduce(0) { $0 + $1.questions.count })
+        }
+    }
+
+    func setLogSource(_ source: String, enabled: Bool) {
+        var next = logSources
+        if enabled { next.insert(source) } else { next.remove(source) }
+        do {
+            try JSONEncoder().encode(next.sorted()).write(to: root.appendingPathComponent("session-sources.json"), options: .atomic)
+            logSources = next
+            storageError = nil
+        } catch { storageError = "无法保存日志读取设置" }
+    }
+    func review(_ task: TaskInfo) {
+        reviewID = task.id
+        tab = "interactions"
+    }
+    var reviewTasks: [TaskInfo] {
+        let pending = attentionTasks
+        guard let id = reviewID, let first = pending.first(where: { $0.id == id }) else { return pending }
+        return [first] + pending.filter { $0.id != id }
+    }
+    func overview() {
+        clearPin(); quickPanel = nil; tab = "tasks"; overviewRevision += 1
+    }
+    private struct PreviousView: Decodable {
+        let positions: [String]
+        let pinned: String
+        let pinUntil: Double
+    }
 
     func start() {
+        if let data = try? Data(contentsOf: root.appendingPathComponent("session-sources.json")),
+           let saved = try? JSONDecoder().decode([String].self, from: data) { logSources = Set(saved) }
+        if defaults.array(forKey: "visibleSources") == nil { defaults.set(true, forKey: "claudeSourceAdded") }
         if let saved = defaults.array(forKey: "visibleSources") as? [String] {
-            let selected = Set(saved).intersection(knownSources)
+            var selected = Set(saved).intersection(knownSources)
+            // Claude Code 是后加的来源，老配置里没有它。升级后默认打开一次；
+            // 之后用户关掉就记住，不再强行加回来。
+            if !defaults.bool(forKey: "claudeSourceAdded") {
+                selected.insert("Claude Code")
+                defaults.set(true, forKey: "claudeSourceAdded")
+                // 写回一次，否则下次启动读到的仍是旧列表，Claude Code 又会被藏起来。
+                defaults.set(knownSources.filter { selected.contains($0) }, forKey: "visibleSources")
+            }
             if !selected.isEmpty { visibleSources = selected }
         }
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -214,8 +280,23 @@ final class Model: ObservableObject {
            let drafts = try? JSONDecoder().decode([String: String].self, from: data) { replyDrafts = drafts }
         if let data = try? Data(contentsOf: root.appendingPathComponent("instruction-drafts.json")),
            let drafts = try? JSONDecoder().decode([String: String].self, from: data) { instructionDrafts = drafts }
+        // Read before the first tick replaces the diagnostics. Restore only
+        // tasks still available from the monitor, never a cached task record.
+        let previous = (try? Data(contentsOf: root.appendingPathComponent("ui-state.json")))
+            .flatMap { try? JSONDecoder().decode(PreviousView.self, from: $0) }
+        if let previous, Set(previous.positions).count == previous.positions.count {
+            orderedIDs = previous.positions
+        }
         tick(at: Date())
-        let clock = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick(at: Date()) }
+        if state == nil { orderedIDs = [] }
+        if let previous, previous.pinUntil > now.timeIntervalSince1970,
+           previous.pinUntil - now.timeIntervalSince1970 <= 300,
+           tasks.contains(where: { $0.id == previous.pinned }) {
+            pinnedID = previous.pinned
+            pinUntil = Date(timeIntervalSince1970: previous.pinUntil)
+            writeDiagnostics()
+        }
+        let clock = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in self?.tick(at: Date()) }
         clock.tolerance = 0.015
         // Keep updating during scroll tracking and menu interactions, too.
         RunLoop.main.add(clock, forMode: .common)
@@ -225,23 +306,30 @@ final class Model: ObservableObject {
         state = snapshot
         let incoming = withDirectQuestions(snapshot.display_tasks ?? snapshot.active)
         observeResults(incoming)
-        var ids = incoming.map(\.id)
-        if ids.isEmpty, let primary = snapshot.primary { ids = [primary.id]; cache[primary.id] = primary }
+        var seen = Set<String>()
+        var ids = incoming.map(\.id).filter { seen.insert($0).inserted }
+        if snapshot.display_tasks == nil, ids.isEmpty, let primary = snapshot.primary { ids = [primary.id]; cache[primary.id] = primary }
         for task in incoming { cache[task.id] = task }
-        if let pinned = pinnedID, !ids.contains(pinned), cache[pinned] != nil { ids.append(pinned) }
+        if let pinned = pinnedID, !ids.contains(pinned), var last = cache[pinned] {
+            if last.isActive {
+                last.status = "unknown"; last.stage = "来源已停止更新"; last.interactions = nil
+                cache[pinned] = last
+            }
+            ids.append(pinned)
+        }
         let preserved = orderedIDs.filter { ids.contains($0) }
         let next = preserved + ids.filter { !preserved.contains($0) }
         if next != orderedIDs { orderedIDs = next }
         cache = cache.filter { ids.contains($0.key) }
         alerts.observe(tasks, now: now)
         syncAttention()
-        let liveKeys = Set(attentionTasks.flatMap { task in (task.interactions ?? []).flatMap { request in request.questions.map { draftKey(task, request, $0) } } })
+        let liveKeys = Set(incoming.flatMap { task in (task.interactions ?? []).flatMap { request in request.questions.map { draftKey(task, request, $0) } } })
         let kept = replyDrafts.filter { liveKeys.contains($0.key) }
         if kept.count != replyDrafts.count { replyDrafts = kept; saveReplyDrafts() }
     }
     func tick(at date: Date) {
         now = date
-        if attentionAlert == nil, let until = pinUntil, date >= until { clearPin() }
+        if modalAlert == nil, let until = pinUntil, date >= until { clearPin() }
         let poll = date.timeIntervalSince(lastPoll) >= 0.5 || date < lastPoll
         if poll {
             lastPoll = date
@@ -282,6 +370,19 @@ final class Model: ObservableObject {
         guard let task = task(at: position) else { notify("位置 \(position) 当前没有任务"); return }
         open(task)
     }
+    private func revealTranscript(_ task: TaskInfo) -> Bool {
+        guard let path = task.transcript, path.hasPrefix("/"),
+              FileManager.default.fileExists(atPath: path) else { return false }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        lastOpenedThread = task.id; writeDiagnostics()
+        return true
+    }
+    func copyResume(_ task: TaskInfo) {
+        guard let command = task.resumeCommand else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(command, forType: .string)
+        notify("已复制 /resume，请在原项目的 Claude Code 中粘贴")
+    }
     func open(_ task: TaskInfo) {
         if task.source == "DSH" {
             guard let sessionId = task.sessionId, !sessionId.isEmpty, sessionId.count <= 128 else {
@@ -289,6 +390,17 @@ final class Model: ObservableObject {
             }
             let dshHome = ProcessInfo.processInfo.environment["DSH_HOME"].map { URL(fileURLWithPath: $0) }
                 ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".dsh")
+            let export = dshHome.appendingPathComponent("dsh-small-screen-status/sessions-export.json")
+            guard let data = try? Data(contentsOf: export),
+                  let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let stamp = payload["heartbeat"] as? Double,
+                  abs(Date().timeIntervalSince1970 - (stamp > 1e11 ? stamp / 1000 : stamp)) <= 5,
+                  let rows = payload["tasks"] as? [Any],
+                  rows.contains(where: { ($0 as? [String: Any])?["sessionId"] as? String == sessionId }) else {
+                if revealTranscript(task) { notify("DSH 插件未提供跳转，已定位本地记录") }
+                else { notify("请在 DSH 中打开会话并检查小屏插件") }
+                return
+            }
             let requestFile = dshHome.appendingPathComponent("dsh-small-screen-status/open-session.json")
             let nonce = UUID().uuidString.lowercased()
             let request: [String: Any] = ["sessionId": sessionId, "nonce": nonce,
@@ -313,6 +425,10 @@ final class Model: ObservableObject {
             }
             return
         }
+        if task.source == "Claude Code" {
+            if !revealTranscript(task) { notify("找不到这个会话的记录文件") }
+            return
+        }
         guard let url = task.threadURL else {
             if task.source == "脚本" { NSWorkspace.shared.activateFileViewerSelecting([root.appendingPathComponent("tasks/\(task.id).json")]) }
             else { notify("这个任务没有可打开的对话") }
@@ -323,7 +439,7 @@ final class Model: ObservableObject {
     }
     func notify(_ message: String) { toast = message; toastUntil = now.addingTimeInterval(7) }
     func toggleTab() {
-        let tabs = ["tasks", "interactions", "tools"]
+        let tabs = PageSegments.pages
         tab = tabs[((tabs.firstIndex(of: tab) ?? 0) + 1) % tabs.count]
         onShow?(); writeDiagnostics()
     }
@@ -471,7 +587,7 @@ final class Model: ObservableObject {
         } catch { registryEditError = "没有可恢复的上一次清单修改" }
     }
     func writeDiagnostics() {
-        let value: [String: Any] = ["positions":orderedIDs, "pinned":pinnedID ?? "", "pinUntil":pinUntil?.timeIntervalSince1970 ?? 0,
+        let value: [String: Any] = ["positions":tasks.map(\.id), "pinned":pinnedID ?? "", "pinUntil":pinUntil?.timeIntervalSince1970 ?? 0,
                                   "tab":tab, "lastOpenedThread":lastOpenedThread ?? "", "registeredHotkeys":registeredHotkeys,
                                   "hotkeyError":hotkeyError ?? "", "attention":attentionAlert?.kind.rawValue ?? "",
                                   "attentionTarget":attentionAlert?.targetID ?? "", "attentionExpires":attentionAlert?.expires?.timeIntervalSince1970 ?? 0,
